@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/kt/page-header";
@@ -32,6 +32,15 @@ export default function BuyerDiscoverPage() {
   const [offerTarget, setOfferTarget] = useState<Avail | null>(null);
   const [qty, setQty] = useState("");
   const [price, setPrice] = useState("");
+  const [sending, setSending] = useState(false);
+  const offerForm = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    if (offerTarget) {
+      offerForm.current?.scrollIntoView({ block: "center" });
+      offerForm.current?.querySelector("input")?.focus({ preventScroll: true });
+    }
+  }, [offerTarget]);
 
   const load = useCallback(async () => {
     try {
@@ -48,6 +57,8 @@ export default function BuyerDiscoverPage() {
   async function sendOffer(e: React.FormEvent) {
     e.preventDefault();
     if (!offerTarget) return;
+    const fields = new FormData(e.currentTarget as HTMLFormElement);
+    setSending(true);
     try {
       await api("/offers", {
         method: "POST",
@@ -58,8 +69,10 @@ export default function BuyerDiscoverPage() {
           unit_id: offerTarget.quantity_unit_id,
           price_per_unit: Number(price),
           price_unit_id: offerTarget.quantity_unit_id,
-          delivery_from: offerTarget.expected_from,
-          delivery_to: offerTarget.expected_to,
+          delivery_from: fields.get("from"),
+          delivery_to: fields.get("to"),
+          delivery_terms: String(fields.get("terms")).trim(),
+          quality_terms: String(fields.get("quality")).trim() || undefined,
         },
       });
       toast.success("Offer sent to farmer.");
@@ -68,6 +81,8 @@ export default function BuyerDiscoverPage() {
       setPrice("");
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Could not send offer.");
+    } finally {
+      setSending(false);
     }
   }
 
@@ -77,17 +92,21 @@ export default function BuyerDiscoverPage() {
       {offerTarget && (
         <Card>
           <CardTitle>Make offer for {offerTarget.crop_name}</CardTitle>
-          <form onSubmit={sendOffer} className="mt-3 flex flex-wrap items-end gap-3">
+          <form ref={offerForm} key={offerTarget.id} onSubmit={sendOffer} className="mt-3 grid gap-3 sm:grid-cols-2">
             <div>
-              <Label>Quantity ({offerTarget.unit_code})</Label>
-              <Input type="number" step="0.01" min="0.01" value={qty} onChange={(e) => setQty(e.target.value)} required />
+              <Label htmlFor="offer-quantity">Quantity ({offerTarget.unit_code})</Label>
+              <Input id="offer-quantity" type="number" step="0.01" min="0.01" value={qty} onChange={(e) => setQty(e.target.value)} required />
             </div>
             <div>
-              <Label>Price per {offerTarget.unit_code} (INR)</Label>
-              <Input type="number" step="0.01" min="0.01" value={price} onChange={(e) => setPrice(e.target.value)} required />
+              <Label htmlFor="offer-price">Price per {offerTarget.unit_code} (INR)</Label>
+              <Input id="offer-price" type="number" step="0.01" min="0.01" value={price} onChange={(e) => setPrice(e.target.value)} required />
             </div>
-            <Button type="submit">Send offer</Button>
-            <Button type="button" variant="ghost" onClick={() => setOfferTarget(null)}>
+            <label>Pickup from<Input type="date" name="from" defaultValue={offerTarget.expected_from} required /></label>
+            <label>Pickup by<Input type="date" name="to" defaultValue={offerTarget.expected_to} required /></label>
+            <label className="sm:col-span-2">Pickup terms<Input name="terms" maxLength={500} required placeholder="Who collects the produce and where?" /></label>
+            <label className="sm:col-span-2">Quality expectations (optional)<Input name="quality" maxLength={500} defaultValue={offerTarget.grade ?? ""} /></label>
+            <Button type="submit" disabled={sending}>Send offer</Button>
+            <Button type="button" variant="ghost" disabled={sending} onClick={() => setOfferTarget(null)}>
               Cancel
             </Button>
           </form>
@@ -110,7 +129,11 @@ export default function BuyerDiscoverPage() {
                 Est. {a.quantity_estimate} {a.unit_code} · {a.expected_from} to {a.expected_to}
               </p>
               {a.farmer_name && <p className="text-xs text-charcoal-500">Farmer: {a.farmer_name}</p>}
-              <Button size="sm" className="mt-3" onClick={() => setOfferTarget(a)}>
+              <Button size="sm" className="mt-3" disabled={sending} onClick={() => {
+                setQty(a.quantity_estimate);
+                setPrice(a.expected_price_per_unit ?? "");
+                setOfferTarget(a);
+              }}>
                 Make offer
               </Button>
             </Card>

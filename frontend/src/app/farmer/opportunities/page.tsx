@@ -31,6 +31,8 @@ export default function FarmerOpportunitiesPage() {
   const [qty, setQty] = useState("500");
   const [from, setFrom] = useState(() => new Date().toISOString().slice(0, 10));
   const [to, setTo] = useState(() => new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10));
+  const [editing, setEditing] = useState<string | null>(null);
+  const [savingEstimate, setSavingEstimate] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -76,6 +78,26 @@ export default function FarmerOpportunitiesPage() {
     }
   }
 
+  async function reviseEstimate(e: React.FormEvent<HTMLFormElement>, id: string) {
+    e.preventDefault();
+    const fields = new FormData(e.currentTarget);
+    setSavingEstimate(true);
+    try {
+      await api(`/availability/${id}`, { method: "PATCH", json: {
+        quantity_estimate: fields.get("quantity"),
+        expected_from: fields.get("from"),
+        expected_to: fields.get("to"),
+      } });
+      setEditing(null);
+      await load();
+      toast.success("Harvest estimate updated.");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Could not update the estimate.");
+    } finally {
+      setSavingEstimate(false);
+    }
+  }
+
   return (
     <>
       <PageHeader title="Buyer opportunities & supply" eyebrow="Upcoming supply" />
@@ -117,9 +139,23 @@ export default function FarmerOpportunitiesPage() {
           <CardTitle>My published availability</CardTitle>
           <div className="mt-3 divide-y divide-border-subtle">
             {avails.map((a) => (
-              <div key={a.id} className="flex items-center justify-between py-2.5 text-sm">
-                <span>{a.crop_name} · Est. {a.quantity_estimate} {a.unit_code} ({a.expected_from} to {a.expected_to})</span>
-                <Badge tone="success">{a.status}</Badge>
+              <div key={a.id} className="grid gap-2 py-2.5 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{a.crop_name} · Est. {a.quantity_estimate} {a.unit_code} ({a.expected_from} to {a.expected_to})</span>
+                  <Badge tone="success">{a.status}</Badge>
+                </div>
+                {a.status === "published" && (editing === a.id ? (
+                  <form className="grid gap-2 sm:grid-cols-3" onSubmit={(e) => reviseEstimate(e, a.id)}>
+                    <label>Estimated quantity ({a.unit_code})<Input name="quantity" type="number" step="0.001" min="0.001" defaultValue={a.quantity_estimate} required /></label>
+                    <label>Harvest from<Input name="from" type="date" defaultValue={a.expected_from} required /></label>
+                    <label>Harvest by<Input name="to" type="date" defaultValue={a.expected_to} required /></label>
+                    <div className="flex gap-2 sm:col-span-3">
+                      <Button size="sm" type="submit" disabled={savingEstimate}>Save estimate</Button>
+                      <Button size="sm" type="button" variant="ghost" disabled={savingEstimate} onClick={() => setEditing(null)}>Cancel</Button>
+                    </div>
+                  </form>
+                ) : <Button size="sm" variant="secondary" className="w-fit" disabled={savingEstimate}
+                  onClick={() => setEditing(a.id)}>Revise estimate</Button>)}
               </div>
             ))}
           </div>

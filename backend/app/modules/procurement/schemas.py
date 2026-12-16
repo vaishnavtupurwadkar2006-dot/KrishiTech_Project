@@ -234,6 +234,7 @@ class OfferOut(BaseModel):
     unit_code: str
     price_per_unit: Decimal
     price_unit_id: int
+    price_unit_code: str
     delivery_from: date
     delivery_to: date
     delivery_terms: str | None
@@ -257,7 +258,7 @@ class AllocateLotIn(BaseModel):
 class OrderStatusIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["ready_for_pickup", "in_transit", "delivered", "completed", "cancelled", "disputed"]
-    received_quantity: Decimal | None = Field(default=None, ge=0)
+    received_quantity: Decimal | None = Field(default=None, ge=0, decimal_places=3)
     reason: str | None = Field(default=None, max_length=500)
 
 
@@ -288,7 +289,9 @@ class OrderOut(BaseModel):
     grade_requirement: str | None
     delivery_from: date
     delivery_to: date
+    delivery_terms: str | None
     status: str
+    cancel_reason: str | None = None
     allocated_quantity: Decimal
     dispatched_quantity: Decimal
     received_quantity: Decimal | None

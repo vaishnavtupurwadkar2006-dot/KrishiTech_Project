@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -52,6 +52,15 @@ def _confirmed_trade_unit(db: Session, unit_id: int) -> Unit:
     if u is None or not u.confirmed or u.to_base is None or u.kind not in ("mass", "count"):
         raise AppError(422, "invalid_unit", "Choose a confirmed mass or count unit.")
     return u
+
+
+def _order_total(db: Session, quantity: Decimal, unit_id: int, price: Decimal, price_unit_id: int) -> Decimal:
+    quantity_unit = _confirmed_trade_unit(db, unit_id)
+    price_unit = _confirmed_trade_unit(db, price_unit_id)
+    if quantity_unit.kind != price_unit.kind:
+        raise AppError(422, "incompatible_price_unit", "Price and quantity must use the same kind of unit.")
+    assert quantity_unit.to_base and price_unit.to_base
+    return (quantity * quantity_unit.to_base / price_unit.to_base * price).quantize(Decimal("0.01"))
 
 
 # ---------------------------------------------------------------- Buyer Verification
@@ -214,6 +223,8 @@ def patch_availability(
     if avail is None:
         raise not_found("Availability not found.")
     ensure_owner(avail.farmer_id, ctx, admin_can_read=False)
+    if (data.expected_to or avail.expected_to) < (data.expected_from or avail.expected_from):
+        raise AppError(422, "invalid_harvest_window", "Harvest end date must be on or after the start date.")
     for field in (
         "expected_from",
         "expected_to",
@@ -233,7 +244,14 @@ def patch_availability(
             now = datetime.now(UTC)
             avail.published_at = avail.published_at or now
             avail.last_confirmed_at = now
-            _match_availability_with_open_requirements(db, avail)
+    if avail.status == "published" and (
+        data.status == "published"
+        or data.expected_from is not None
+        or data.expected_to is not None
+        or data.quantity_estimate is not None
+    ):
+        avail.last_confirmed_at = datetime.now(UTC)
+        _match_availability_with_open_requirements(db, avail)
     record(
         db,
         "availability.update",
@@ -618,8 +636,7 @@ def _ensure_offer_party(ctx: AuthContext, offer: Offer) -> str:
 def create_offer(db: Session, ctx: AuthContext, data: OfferCreate, meta: RequestMeta) -> Offer:
     if data.delivery_to < data.delivery_from:
         raise AppError(422, "invalid_delivery_window", "Delivery end date must be on or after start date.")
-    _confirmed_trade_unit(db, data.unit_id)
-    _confirmed_trade_unit(db, data.price_unit_id)
+    _order_total(db, data.quantity, data.unit_id, data.price_per_unit, data.price_unit_id)
 
     crop_cycle_id: uuid.UUID | None = None
     if ctx.role == "buyer":
@@ -629,8 +646,10 @@ def create_offer(db: Session, ctx: AuthContext, data: OfferCreate, meta: Request
         buyer_profile_id = bp.id
         if data.availability_id:
             av = db.get(CropAvailability, data.availability_id)
-            if av is None:
+            if av is None or av.status != "published":
                 raise not_found("Availability not found.")
+            if av.crop_id != data.crop_id:
+                raise AppError(422, "offer_crop_mismatch", "Choose the crop listed in the harvest estimate.")
             farmer_id = av.farmer_id
             crop_cycle_id = av.crop_cycle_id
         elif data.farmer_id:
@@ -706,6 +725,9 @@ def counter_offer(
     party = _ensure_offer_party(ctx, offer)
     if _awaiting_party(offer) != party:
         raise AppError(409, "not_your_turn", "Wait for the other party to respond to the latest proposal.")
+    if data.delivery_to < data.delivery_from:
+        raise AppError(422, "invalid_delivery_window", "Delivery end date must be on or after start date.")
+    _order_total(db, data.quantity, data.unit_id, data.price_per_unit, data.price_unit_id)
 
     for co in offer.counter_offers:
         if co.status == "pending":
@@ -747,13 +769,21 @@ def counter_offer(
     return offer
 
 
-def accept_offer(db: Session, ctx: AuthContext, offer_id: uuid.UUID, meta: RequestMeta) -> ProcurementOrder:
+def accept_offer(
+    db: Session,
+    ctx: AuthContext,
+    offer_id: uuid.UUID,
+    meta: RequestMeta,
+    expected_round: int | None = None,
+) -> ProcurementOrder:
     offer = db.scalar(select(Offer).where(Offer.id == offer_id).with_for_update())
     if offer is None:
         raise not_found("Offer not found.")
     party = _ensure_offer_party(ctx, offer)
     if offer.status == "accepted":
         raise AppError(409, "offer_already_accepted", "This offer has already been accepted.")
+    if expected_round is not None and offer.current_round != expected_round:
+        raise AppError(409, "offer_terms_changed", "The offer terms changed. Review the latest proposal.")
     if _awaiting_party(offer) != party:
         raise AppError(409, "not_your_turn", "Only the receiving party can accept the latest proposal.")
 
@@ -765,15 +795,17 @@ def accept_offer(db: Session, ctx: AuthContext, offer_id: uuid.UUID, meta: Reque
         qty, unit_id = latest.quantity, latest.unit_id
         price, price_unit_id = latest.price_per_unit, latest.price_unit_id
         d_from, d_to, d_terms = latest.delivery_from, latest.delivery_to, latest.delivery_terms
+        quality_terms = latest.quality_terms
     else:
         qty, unit_id = offer.quantity, offer.unit_id
         price, price_unit_id = offer.price_per_unit, offer.price_unit_id
         d_from, d_to, d_terms = offer.delivery_from, offer.delivery_to, offer.delivery_terms
+        quality_terms = offer.quality_terms
 
     offer.status = "accepted"
     offer.accepted_at = now
 
-    agreed_total = (qty * price).quantize(Decimal("0.01"))
+    agreed_total = _order_total(db, qty, unit_id, price, price_unit_id)
     order_no = f"KT-{now.year}-{uuid.uuid4().hex[:6].upper()}"
     cycle = db.get(CropCycle, offer.crop_cycle_id) if offer.crop_cycle_id else None
 
@@ -791,6 +823,7 @@ def accept_offer(db: Session, ctx: AuthContext, offer_id: uuid.UUID, meta: Reque
         agreed_price_per_unit=price,
         price_unit_id=price_unit_id,
         agreed_total=agreed_total,
+        grade_requirement=quality_terms,
         delivery_from=d_from,
         delivery_to=d_to,
         delivery_terms=d_terms,
@@ -887,9 +920,8 @@ def allocate_lot_to_order(
     quantity: Decimal,
     meta: RequestMeta,
 ) -> LotAllocation:
-    # Lock lot first, then order (DATABASE_SCHEMA.md §6, §10)
-    lot = db.scalar(select(ProduceLot).where(ProduceLot.id == lot_id).with_for_update())
     order = db.scalar(select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update())
+    lot = db.scalar(select(ProduceLot).where(ProduceLot.id == lot_id).with_for_update())
     if lot is None or order is None:
         raise not_found("Lot or order not found.")
     ensure_owner(order.farmer_id, ctx, admin_can_read=False)
@@ -967,10 +999,11 @@ def release_allocation(
     alloc = db.get(LotAllocation, alloc_id)
     if alloc is None:
         raise not_found("Allocation not found.")
-    lot = db.scalar(select(ProduceLot).where(ProduceLot.id == alloc.lot_id).with_for_update())
     order = db.scalar(select(ProcurementOrder).where(ProcurementOrder.id == alloc.order_id).with_for_update())
+    lot = db.scalar(select(ProduceLot).where(ProduceLot.id == alloc.lot_id).with_for_update())
     assert lot and order
     ensure_owner(order.farmer_id, ctx, admin_can_read=False)
+    db.refresh(alloc)
     if alloc.status != "reserved":
         raise AppError(409, "cannot_release", f"Cannot release an allocation in status '{alloc.status}'.")
 
@@ -994,6 +1027,26 @@ def release_allocation(
     )
     db.commit()
     return alloc
+
+
+def _locked_reserved_lots(
+    db: Session, order: ProcurementOrder
+) -> tuple[list[LotAllocation], dict[uuid.UUID, ProduceLot]]:
+    """Lock an order's reserved produce lots in deterministic lot_id order."""
+    reserved = sorted(
+        (alloc for alloc in order.allocations if alloc.status == "reserved"),
+        key=lambda alloc: (alloc.lot_id, alloc.id),
+    )
+    lot_ids = sorted({alloc.lot_id for alloc in reserved})
+    if not lot_ids:
+        return reserved, {}
+    lots = {
+        lot.id: lot
+        for lot in db.scalars(
+            select(ProduceLot).where(ProduceLot.id.in_(lot_ids)).order_by(ProduceLot.id).with_for_update()
+        )
+    }
+    return reserved, lots
 
 
 def transition_order_status(
@@ -1021,46 +1074,62 @@ def transition_order_status(
     elif target == "in_transit":
         if not is_farmer or prev != "ready_for_pickup":
             raise AppError(409, "invalid_order_transition", "Order must be ready for pickup before dispatch.")
-        for alloc in order.allocations:
-            if alloc.status == "reserved":
-                lot = db.scalar(select(ProduceLot).where(ProduceLot.id == alloc.lot_id).with_for_update())
-                if lot:
-                    lot.reserved_quantity = max(Decimal("0"), lot.reserved_quantity - alloc.quantity)
-                    lot.dispatched_quantity += alloc.quantity
-                    lot.status = (
-                        "depleted"
-                        if lot.available_quantity <= 0 and lot.reserved_quantity == 0
-                        else lot.status
-                    )
-                alloc.status = "dispatched"
+        reserved, lots = _locked_reserved_lots(db, order)
+        for alloc in reserved:
+            lot = lots.get(alloc.lot_id)
+            if lot:
+                lot.reserved_quantity = max(Decimal("0"), lot.reserved_quantity - alloc.quantity)
+                lot.dispatched_quantity += alloc.quantity
+                lot.status = (
+                    "depleted"
+                    if lot.available_quantity <= 0 and lot.reserved_quantity == 0
+                    else lot.status
+                )
+            alloc.status = "dispatched"
         order.dispatched_quantity = order.allocated_quantity
     elif target == "delivered":
         if not is_buyer or prev != "in_transit":
             raise AppError(
                 409, "invalid_order_transition", "Only the buyer can confirm delivery of an in-transit order."
             )
-        order.received_quantity = (
-            data.received_quantity if data.received_quantity is not None else order.dispatched_quantity
-        )
+        received = data.received_quantity
+        if received is None or received > order.dispatched_quantity:
+            raise AppError(
+                422, "invalid_receipt_quantity", "Enter the quantity received, up to the dispatched quantity."
+            )
+        if received < order.dispatched_quantity and not (data.reason or "").strip():
+            raise AppError(
+                422, "receipt_reason_required", "Explain why less than the dispatched quantity was received."
+            )
+        order.received_quantity = received
     elif target == "completed":
         if not (is_buyer or ctx.is_admin) or prev not in ("delivered", "disputed"):
             raise AppError(409, "invalid_order_transition", "Order must be delivered before completion.")
     elif target == "cancelled":
         if prev not in ("confirmed", "partially_allocated", "allocated", "ready_for_pickup"):
-            raise AppError(409, "invalid_order_transition", "Cannot cancel an order after dispatch.")
-        order.cancel_reason = data.reason
-        for alloc in order.allocations:
-            if alloc.status == "reserved":
-                lot = db.scalar(select(ProduceLot).where(ProduceLot.id == alloc.lot_id).with_for_update())
-                if lot:
-                    lot.reserved_quantity = max(Decimal("0"), lot.reserved_quantity - alloc.quantity)
-                    lot.status = (
-                        "available"
-                        if lot.reserved_quantity == 0 and lot.dispatched_quantity == 0
-                        else "partially_reserved"
-                    )
-                alloc.status = "released"
+            message = (
+                "This order has already been handed over and cannot be cancelled."
+                if prev in ("in_transit", "delivered", "completed", "disputed")
+                else f"Order in status '{prev}' cannot be cancelled."
+            )
+            raise AppError(409, "invalid_order_transition", message)
+        reason = (data.reason or "").strip()
+        if not reason:
+            raise AppError(422, "cancel_reason_required", "Provide a reason for cancelling the order.")
+        order.cancel_reason = reason
+        reserved, lots = _locked_reserved_lots(db, order)
+        for alloc in reserved:
+            lot = lots.get(alloc.lot_id)
+            if lot:
+                lot.reserved_quantity = max(Decimal("0"), lot.reserved_quantity - alloc.quantity)
+                lot.status = (
+                    "available"
+                    if lot.reserved_quantity == 0 and lot.dispatched_quantity == 0
+                    else "partially_reserved"
+                )
+            alloc.status = "released"
         order.allocated_quantity = Decimal("0")
+        data = data.model_copy(update={"reason": reason})
     elif target == "disputed" and prev not in ("in_transit", "delivered"):
         raise AppError(
             409, "invalid_order_transition", "Disputes apply only to in-transit or delivered orders."
@@ -1083,7 +1152,7 @@ def transition_order_status(
 def propose_change_request(
     db: Session, ctx: AuthContext, order_id: uuid.UUID, data: OrderChangeRequestIn, meta: RequestMeta
 ) -> OrderChangeRequest:
-    order = db.get(ProcurementOrder, order_id)
+    order = db.scalar(select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update())
     if order is None:
         raise not_found("Order not found.")
     if ctx.role == "farmer" and order.farmer_id == ctx.user.id:
@@ -1095,6 +1164,7 @@ def propose_change_request(
     else:
         raise not_found("Order not found.")
 
+    _validate_order_change(order, data.change_type, data.new_quantity, data.new_delivery_to)
     existing = db.scalar(
         select(OrderChangeRequest).where(
             OrderChangeRequest.order_id == order.id, OrderChangeRequest.status == "pending"
@@ -1116,6 +1186,29 @@ def propose_change_request(
     return cr
 
 
+def _validate_order_change(
+    order: ProcurementOrder, change_type: str, quantity: Decimal | None, delivery_to: date | None
+) -> None:
+    if order.status not in ("confirmed", "partially_allocated", "allocated", "ready_for_pickup"):
+        raise AppError(409, "order_change_unavailable", "Order terms can only be changed before dispatch.")
+    if change_type == "reduce_quantity" and (
+        quantity is None or quantity >= order.agreed_quantity or quantity < order.allocated_quantity
+    ):
+        raise AppError(
+            422, "invalid_reduced_quantity", "Enter a lower quantity that covers all existing allocations."
+        )
+    if change_type == "extend_delivery_window" and (delivery_to is None or delivery_to <= order.delivery_to):
+        raise AppError(
+            422, "invalid_delivery_window", "Enter a date after the current end of the pickup window."
+        )
+    if change_type == "cancel_remaining" and not (
+        Decimal("0") < order.allocated_quantity < order.agreed_quantity
+    ):
+        raise AppError(
+            409, "no_partial_allocation", "Cancelling the remainder requires a partial allocation."
+        )
+
+
 def respond_change_request(
     db: Session, ctx: AuthContext, cr_id: uuid.UUID, decision: str, meta: RequestMeta
 ) -> OrderChangeRequest:
@@ -1124,6 +1217,7 @@ def respond_change_request(
         raise not_found("Change request not found.")
     order = db.scalar(select(ProcurementOrder).where(ProcurementOrder.id == cr.order_id).with_for_update())
     assert order is not None
+    db.refresh(cr)
     if ctx.role == "farmer" and order.farmer_id == ctx.user.id:
         party = "farmer"
     elif (
@@ -1145,16 +1239,19 @@ def respond_change_request(
     cr.responded_at = now
 
     if decision == "accept":
+        _validate_order_change(order, cr.change_type, cr.new_quantity, cr.new_delivery_to)
         cr.status = "accepted"
         if cr.change_type == "reduce_quantity" and cr.new_quantity is not None:
             if cr.new_quantity < order.allocated_quantity:
                 raise AppError(
                     409, "below_allocated", "New quantity cannot be less than already allocated quantity."
                 )
-            order.shortfall_quantity = max(Decimal("0"), order.agreed_quantity - cr.new_quantity)
+            order.shortfall_quantity = (order.shortfall_quantity or Decimal("0")) + (
+                order.agreed_quantity - cr.new_quantity
+            )
             order.agreed_quantity = cr.new_quantity
-            order.agreed_total = (order.agreed_quantity * order.agreed_price_per_unit).quantize(
-                Decimal("0.01")
+            order.agreed_total = _order_total(
+                db, order.agreed_quantity, order.unit_id, order.agreed_price_per_unit, order.price_unit_id
             )
             _recompute_order_allocation_status(
                 db, order, ctx.user.id, "change_request", f"Accepted quantity reduction to {cr.new_quantity}"
@@ -1162,10 +1259,12 @@ def respond_change_request(
         elif cr.change_type == "extend_delivery_window" and cr.new_delivery_to is not None:
             order.delivery_to = cr.new_delivery_to
         elif cr.change_type == "cancel_remaining":
-            order.shortfall_quantity = max(Decimal("0"), order.agreed_quantity - order.allocated_quantity)
+            order.shortfall_quantity = (order.shortfall_quantity or Decimal("0")) + (
+                order.agreed_quantity - order.allocated_quantity
+            )
             order.agreed_quantity = order.allocated_quantity
-            order.agreed_total = (order.agreed_quantity * order.agreed_price_per_unit).quantize(
-                Decimal("0.01")
+            order.agreed_total = _order_total(
+                db, order.agreed_quantity, order.unit_id, order.agreed_price_per_unit, order.price_unit_id
             )
             _recompute_order_allocation_status(
                 db, order, ctx.user.id, "change_request", "Cancelled remaining unallocated quantity"

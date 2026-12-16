@@ -164,7 +164,7 @@ Public registration never accepts a `role` field.
 | Method | Path | Role | Purpose |
 |---|---|---|---|
 | GET | `/orders` · `/orders/{id}` | parties | Orders with `agreed_quantity`, `allocated_quantity`, `dispatched_quantity`, `received_quantity`, status history |
-| POST | `/orders/{id}/status` | party allowed by state machine | Manual steps only: farmer → `ready_for_pickup` (requires status `allocated`), `in_transit`; buyer → `delivered` (with `received_quantity`), `completed`; either → `cancelled` (before dispatch) or `disputed`, with reason. `partially_allocated` and `allocated` **cannot** be set here — they follow allocations |
+| POST | `/orders/{id}/status` | party allowed by state machine | Farmer marks allocated produce `ready_for_pickup` and records handover as `in_transit`. Buyer records `delivered` with an explicit `received_quantity` in the order unit. It cannot exceed the dispatched quantity, and a smaller receipt requires a reason. The buyer can then complete the order. Cancellation before dispatch and disputes use the same endpoint. Allocation determines `partially_allocated` and `allocated`. |
 | GET/POST | `/orders/{id}/change-requests` | parties | Propose `reduce_quantity` · `extend_delivery_window` · `cancel_remaining` |
 | POST | `/order-change-requests/{id}/accept` · `/reject` · `/withdraw` | other party / proposer | Accepting applies the change and recomputes the order status from its allocations |
 | GET | `/lots` · `/lots/{id}` | F (owner), B (allocated to their order) | Lots with actual / reserved / dispatched / available |

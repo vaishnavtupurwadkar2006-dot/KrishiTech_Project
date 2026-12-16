@@ -158,6 +158,7 @@ def _offer_out(o: Offer, db: Session) -> OfferOut:
         unit_code=unit.code if unit else "",
         price_per_unit=o.price_per_unit,
         price_unit_id=o.price_unit_id,
+        price_unit_code=_unit_code(db, o.price_unit_id),
         delivery_from=o.delivery_from,
         delivery_to=o.delivery_to,
         delivery_terms=o.delivery_terms,
@@ -173,9 +174,15 @@ def _offer_out(o: Offer, db: Session) -> OfferOut:
                 "round_no": co.round_no,
                 "proposed_by": co.proposed_by,
                 "quantity": str(co.quantity),
+                "unit_id": co.unit_id,
+                "unit_code": _unit_code(db, co.unit_id),
                 "price_per_unit": str(co.price_per_unit),
+                "price_unit_id": co.price_unit_id,
+                "price_unit_code": _unit_code(db, co.price_unit_id),
                 "delivery_from": str(co.delivery_from),
                 "delivery_to": str(co.delivery_to),
+                "delivery_terms": co.delivery_terms,
+                "quality_terms": co.quality_terms,
                 "message": co.message,
                 "status": co.status,
                 "created_at": co.created_at.isoformat(),
@@ -185,6 +192,11 @@ def _offer_out(o: Offer, db: Session) -> OfferOut:
         order_id=ord_row,
         created_at=o.created_at,
     )
+
+
+def _unit_code(db: Session, unit_id: int) -> str:
+    unit = db.get(Unit, unit_id)
+    return unit.code if unit else ""
 
 
 def _order_out(o: ProcurementOrder, db: Session) -> OrderOut:
@@ -218,7 +230,9 @@ def _order_out(o: ProcurementOrder, db: Session) -> OrderOut:
         grade_requirement=o.grade_requirement,
         delivery_from=o.delivery_from,
         delivery_to=o.delivery_to,
+        delivery_terms=o.delivery_terms,
         status=o.status,
+        cancel_reason=o.cancel_reason,
         allocated_quantity=o.allocated_quantity,
         dispatched_quantity=o.dispatched_quantity,
         received_quantity=o.received_quantity,
@@ -666,10 +680,11 @@ def counter_offer(
 def accept_offer(
     offer_id: uuid.UUID,
     request: Request,
+    expected_round: int | None = Query(default=None, ge=0),
     ctx: AuthContext = Depends(get_auth),
     db: Session = Depends(get_db),
 ) -> OrderOut:
-    return _order_out(service.accept_offer(db, ctx, offer_id, request_meta(request)), db)
+    return _order_out(service.accept_offer(db, ctx, offer_id, request_meta(request), expected_round), db)
 
 
 @router.post("/offers/{offer_id}/reject", response_model=OfferOut)

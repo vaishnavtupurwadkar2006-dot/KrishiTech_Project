@@ -1,6 +1,7 @@
 "use client";
 
 import { Package } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
@@ -35,6 +36,7 @@ export default function FarmerHarvestLotsPage() {
   return (
     <>
       <PageHeader title="Harvest & produce lots" eyebrow="Actual stock" />
+      <Link href="/farmer/orders" className="text-sm underline">View orders to allocate produce</Link>
       {lots.length === 0 ? (
         <Card>
           <EmptyState
