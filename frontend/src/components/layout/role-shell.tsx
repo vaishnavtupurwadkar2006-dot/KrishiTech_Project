@@ -145,7 +145,7 @@ function MobileTopBar({ role, onMenu }: { role: Role; onMenu: () => void }) {
   return (
     <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-line bg-surface/95 px-4 backdrop-blur lg:hidden">
       <Link href={homeFor(role)} aria-label="KrishiTech home">
-        <Brand />
+        <Brand compact />
       </Link>
       <button type="button" onClick={onMenu} className="rounded-full p-3 hover:bg-soft-100" aria-label="Open menu">
         <Menu className="size-5" />
